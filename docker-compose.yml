@@ -83,9 +83,21 @@ services:
       HOMEPAGE_VAR_USER_LOCATION_LABEL: ${USER_LOCATION_LABEL}
       HOMEPAGE_VAR_PAPERLESS_API_KEY: ${PAPERLESS_API_KEY}
       HOMEPAGE_VAR_IMMICH_API_KEY: ${IMMICH_API_KEY}
+      HOMEPAGE_VAR_AUDIOBOOKSHELF_API_KEY: ${AUDIOBOOKSHELF_API_KEY}
+      HOMEPAGE_VAR_ROMM_USERNAME: ${ROMM_USERNAME}
+      HOMEPAGE_VAR_ROMM_PASSWORD: ${ROMM_PASSWORD}
+      HOMEPAGE_VAR_GITEA_API_KEY: ${GITEA_API_KEY}
+      HOMEPAGE_VAR_JELLYFIN_API_KEY: ${JELLYFIN_API_KEY}
+      HOMEPAGE_VAR_QBT_USERNAME: ${QBT_USERNAME}
+      HOMEPAGE_VAR_QBT_PASSWORD: ${QBT_PASSWORD}
+      HOMEPAGE_VAR_JACKETT_PASSWORD: ${JACKETT_PASSWORD}
+      HOMEPAGE_VAR_GLUETUN_API_KEY: ${GLUETUN_API_KEY}
     networks:
       pihole_net:
         ipv4_address: 10.2.0.5
+      # The media stack's network, so Homepage can reach gluetun's control
+      # server (port 8000 isn't published; Paperless already uses it)
+      default: {}
 
   fourget:
     container_name: fourget
@@ -376,6 +388,100 @@ services:
     networks:
       pihole_net:
         ipv4_address: 10.2.0.25
+
+  audiobookshelf:
+    container_name: audiobookshelf
+    image: ghcr.io/advplyr/audiobookshelf:latest
+    restart: unless-stopped
+    ports:
+      - "13378:80"
+    volumes:
+      - ./audiobookshelf/config:/config
+      - ./audiobookshelf/metadata:/metadata
+      - ./audiobookshelf/audiobooks:/audiobooks
+      - ./audiobookshelf/podcasts:/podcasts
+    environment:
+      TZ: America/Denver
+    networks:
+      pihole_net:
+        ipv4_address: 10.2.0.26
+
+  gluetun:
+    image: qmcgaw/gluetun
+    container_name: gluetun
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun:/dev/net/tun]
+    ports:
+      - 8090:8090
+    volumes:
+      - ./gluetun:/gluetun
+    environment:
+      - VPN_SERVICE_PROVIDER=protonvpn
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${PROTON_VPN_WIREGUARD_PRIVATE_KEY}
+      - VPN_PORT_FORWARDING=on
+      - >-
+        VPN_PORT_FORWARDING_UP_COMMAND=/bin/sh -c 'wget -O- --retry-connrefused --header "Authorization: Bearer ${QBT_API_KEY}" --post-data "json={\"listen_port\":{{PORTS}}}" http://127.0.0.1:8090/api/v2/app/setPreferences 2>&1'
+      - PORT_FORWARD_ONLY=on
+      - SERVER_COUNTRIES=United States
+      - SERVER_CITIES=Denver
+      - TZ=America/Denver
+    restart: unless-stopped
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    network_mode: "service:gluetun"
+    depends_on: [gluetun]
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/Denver
+      - WEBUI_PORT=8090
+    volumes:
+      - ./qbittorrent:/config
+      - /mnt/pistack-data/pistack/data:/data          # same path as HolyArrs
+    restart: unless-stopped
+
+  holyarrs:
+    image: holyarrs/holyarrs:latest
+    container_name: holyarrs
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/Denver
+    volumes:
+      - ./holyarrs/config:/config
+      - /mnt/pistack-data/pistack/data:/data
+    ports:
+      - 6262:6262
+    restart: unless-stopped
+
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    container_name: jackett
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/Denver
+      - AUTO_UPDATE=true
+    volumes:
+      - ./jackett:/config
+    ports:
+      - 9117:9117
+    restart: unless-stopped
+
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    user: 1000:1000
+    volumes:
+      - ./jellyfin/config:/config
+      - ./jellyfin/cache:/cache
+      - /mnt/pistack-data/pistack/data/media:/data/media:ro
+    ports:
+      - 8096:8096
+    restart: unless-stopped
 
 networks:
   pihole_net:

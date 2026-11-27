@@ -61,6 +61,74 @@
           key: {{HOMEPAGE_VAR_IMMICH_API_KEY}}
           version: 2
 
+- Media:
+    - Jellyfin:
+        href: http://192.168.0.40:8096
+        description: Movies, shows and music
+        icon: jellyfin
+        container: jellyfin
+        widget:
+          type: jellyfin
+          url: http://192.168.0.40:8096
+          key: {{HOMEPAGE_VAR_JELLYFIN_API_KEY}}
+          version: 2
+          enableBlocks: true
+          enableNowPlaying: true
+    - HolyArrs:
+        href: http://192.168.0.40:6262
+        description: Finds and requests movies, shows and music
+        icon: mdi-movie-search
+        container: holyarrs
+    - Audiobookshelf:
+        href: http://192.168.0.40:13378
+        description: Audiobooks and podcasts
+        icon: audiobookshelf
+        container: audiobookshelf
+        widget:
+          type: audiobookshelf
+          url: http://10.2.0.26:80
+          key: {{HOMEPAGE_VAR_AUDIOBOOKSHELF_API_KEY}}
+    - RomM:
+        href: http://192.168.0.40:8080
+        description: Retro game library
+        icon: romm
+        container: romm
+        widget:
+          type: romm
+          url: http://10.2.0.23:8080
+          username: {{HOMEPAGE_VAR_ROMM_USERNAME}}
+          password: {{HOMEPAGE_VAR_ROMM_PASSWORD}}
+
+- Downloads:
+    - qBittorrent:
+        href: http://192.168.0.40:8090
+        description: Torrent client (behind the VPN)
+        icon: qbittorrent
+        container: qbittorrent
+        widget:
+          type: qbittorrent
+          url: http://192.168.0.40:8090
+          username: {{HOMEPAGE_VAR_QBT_USERNAME}}
+          password: {{HOMEPAGE_VAR_QBT_PASSWORD}}
+    - Jackett:
+        href: http://192.168.0.40:9117
+        description: Torrent indexer search
+        icon: jackett
+        container: jackett
+        widget:
+          type: jackett
+          url: http://192.168.0.40:9117
+          password: {{HOMEPAGE_VAR_JACKETT_PASSWORD}}
+    - Gluetun:
+        description: ProtonVPN tunnel for qBittorrent
+        icon: gluetun
+        container: gluetun
+        widget:
+          type: gluetun
+          url: http://gluetun:8000
+          key: {{HOMEPAGE_VAR_GLUETUN_API_KEY}}
+          version: 2
+
 - System Management:
     - Portainer:
         href: http://192.168.0.40:9000
@@ -92,3 +160,21 @@
           url: http://192.168.0.40:81
           username: {{HOMEPAGE_VAR_NPM_USERNAME}}
           password: {{HOMEPAGE_VAR_NPM_PASSWORD}}
+    - Gitea:
+        href: http://192.168.0.40:3030
+        description: Self-hosted Git
+        icon: gitea
+        container: gitea
+        widget:
+          type: gitea
+          url: http://10.2.0.12:3000
+          key: {{HOMEPAGE_VAR_GITEA_API_KEY}}
+    - Glances:
+        href: http://192.168.0.40:61208
+        description: System monitor
+        icon: glances
+        container: glances
+    - 4play:
+        description: Render server for 4get's Google scraper
+        icon: mdi-firefox
+        container: fourplay

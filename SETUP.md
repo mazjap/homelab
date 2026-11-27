@@ -119,6 +119,15 @@ FPLAY_PASSWORD=YourLettersAndDigitsOnlyPassword
 
 # Auto-update - Where the weekly update report is emailed
 UPDATE_EMAIL=your-email@gmail.com
+
+# Audiobookshelf - Set later in setup via web UI (for the Homepage widget)
+AUDIOBOOKSHELF_API_KEY=YourAudiobookshelfApiKey
+
+# Gluetun - ProtonVPN WireGuard private key (see Media Stack Setup, step 1)
+PROTON_VPN_WIREGUARD_PRIVATE_KEY=YourProtonWireGuardPrivateKey
+
+# qBittorrent - Set later in setup via web UI (see Media Stack Setup, step 2)
+QBT_API_KEY=YourQbittorrentApiKey
 ```
 
 All other environment variables can be set now.
@@ -169,6 +178,19 @@ docker ps
 | RomM                | 10.2.0.23 | 8080          | 8080          | http://192.168.0.40:8080 |
 | RomM DB             | 10.2.0.24 | -             | 3306          | N/A (internal)           |
 | 4play               | 10.2.0.25 | 127.0.0.1:3131 | 3030, 3000   | N/A (see 4play Setup)    |
+| Audiobookshelf      | 10.2.0.26 | 13378         | 80            | http://audiobooks.home   |
+
+The media stack runs on Compose's default network (`pistack_default`), not
+`pihole_net`, so it has no fixed IPs. Containers on it reach each other by
+service name (`jackett`, `gluetun`, ...).
+
+| Service             | Network         | External Port | Internal Port | Access URL               |
+|---------------------|-----------------|---------------|---------------|--------------------------|
+| Gluetun (VPN)       | pistack_default | 8090          | -             | N/A (serves qBittorrent) |
+| qBittorrent         | gluetun's       | 8090 (via gluetun) | 8090     | http://192.168.0.40:8090 |
+| Jackett             | pistack_default | 9117          | 9117          | http://192.168.0.40:9117 |
+| HolyArrs            | pistack_default | 6262          | 6262          | http://192.168.0.40:6262 |
+| Jellyfin            | pistack_default | 8096          | 8096          | http://192.168.0.40:8096 |
 
 ### Pihole Setup
 
@@ -204,6 +226,7 @@ nginx.home         192.168.0.40
 portainer.home     192.168.0.40
 glances.home       192.168.0.40
 nginx.home         192.168.0.40
+audiobooks.home    192.168.0.40
 ```
 
 ### Router Configuration
@@ -425,6 +448,39 @@ Edit configuration files:
 
 Note: Homepage pulls secrets from `.env` through mappings defined in docker-compose.yml. If widgets aren't working, verify that the base secrets (PIHOLE_API_KEY, PORTAINER_API_KEY, etc.) are set correctly in `.env`.
 
+**Widget credentials.** Most widgets need a key or login in `.env`. After
+setting any of them, run `docker compose up -d homepage`.
+
+| `.env` variable | Where it comes from |
+|-----------------|---------------------|
+| `GITEA_API_KEY` | Gitea -> Settings -> Applications -> Generate New Token, with read access to notifications, issues and repositories |
+| `ROMM_USERNAME`, `ROMM_PASSWORD` | Your RomM login |
+| `JELLYFIN_API_KEY` | Jellyfin -> Dashboard -> API Keys -> + |
+| `QBT_USERNAME`, `QBT_PASSWORD` | Your qBittorrent web UI login (`QBT_API_KEY` is only used by gluetun) |
+| `JACKETT_PASSWORD` | Jackett's admin password (leave empty if you didn't set one) |
+| `GLUETUN_API_KEY` | `openssl rand -hex 32`, also written to `gluetun/auth/config.toml` (below) |
+
+Gluetun's control server (port 8000, not published, since Paperless uses
+8000) needs an API key before it answers. Homepage also joins the media
+stack's network (`default` in its `networks:`) so it can reach `gluetun:8000`.
+Create a read-only role for Homepage, then restart gluetun and reattach
+qbittorrent to it:
+```bash
+sudo mkdir -p gluetun/auth
+sudo tee gluetun/auth/config.toml >/dev/null <<TOML
+[[roles]]
+name = "homepage"
+routes = ["GET /v1/publicip/ip", "GET /v1/portforward", "GET /v1/openvpn/portforwarded"]
+auth = "apikey"
+apikey = "$(grep '^GLUETUN_API_KEY=' .env | cut -d= -f2)"
+TOML
+sudo chmod 600 gluetun/auth/config.toml
+docker compose restart gluetun && docker compose up -d --force-recreate qbittorrent
+```
+
+HolyArrs and 4play have no Homepage widget, so their tiles only show container
+status.
+
 ### Linkding Setup
 
 1. Access: http://linkding.home
@@ -449,6 +505,151 @@ Note: Homepage pulls secrets from `.env` through mappings defined in docker-comp
 - Web UI: Upload button
 - Watch folder: Copy to `~/pistack/paperless/consume/`
 - Mobile app: "Swift Paperless" on iOS
+
+### Audiobookshelf Setup
+
+1. Access: http://audiobooks.home (or http://192.168.0.40:13378)
+2. Create the root (admin) account
+3. Add libraries, using the folders mounted into the container:
+   - Audiobooks library → folder `/audiobooks`
+   - Podcasts library → folder `/podcasts`
+4. Generate an API key for the Homepage widget:
+   - Settings -> API Keys -> Add API Key
+   - Add to `.env` as `AUDIOBOOKSHELF_API_KEY`
+   - Restart homepage: `docker compose up -d homepage`
+5. (Optional) Settings -> Backups: turn on automatic backups (saved under
+   `~/pistack/audiobookshelf/metadata/backups/`)
+
+Nginx Proxy Manager: when adding the `audiobooks.home` proxy host
+(`http://10.2.0.26:80`), turn on **Websockets Support**. The web player and
+apps don't work without it.
+
+**Add audiobooks:**
+- From a Mac, copy a folder of books over SSH (one folder per book, ideally
+  `Author/Book Title/`). The trailing slashes matter: they copy the folder's
+  contents rather than the folder itself:
+```bash
+   rsync -av --progress ~/path/to/Audiobooks/ jman@192.168.0.40:~/pistack/audiobookshelf/audiobooks/
+```
+- Audiobookshelf watches the folder and picks up new books on its own. If
+  something doesn't show up, run Library -> Scan.
+- Mobile app: "Audiobookshelf" on iOS/Android, with server URL
+  `http://audiobooks.home`. It works away from home over WireGuard.
+
+### Media Stack Setup (Gluetun, qBittorrent, Jackett, HolyArrs, Jellyfin)
+
+```
+HolyArrs ──search──> Jackett ──> torrent indexers
+    │
+    └──send torrent──> qBittorrent ──all traffic──> Gluetun ──WireGuard──> ProtonVPN
+                           │
+                           └──> /data/torrents ──HolyArrs imports──> /data/media ──> Jellyfin
+```
+
+- **Gluetun** is the VPN. qBittorrent uses `network_mode: service:gluetun`, so
+  it has no network of its own: if the VPN is down, qBittorrent is offline
+  rather than leaking your IP. qBittorrent's web UI port (8090) is published on
+  gluetun for the same reason.
+- **Jackett** turns torrent sites into a search API.
+- **HolyArrs** finds and requests movies, shows and music, sends them to
+  qBittorrent, then moves finished downloads into the library.
+- **Jellyfin** streams the library.
+
+**Folder layout.** qBittorrent and HolyArrs both mount the same folder as
+`/data`, so a finished download can be hardlinked into the library instead of
+copied (no double disk usage while seeding). Jellyfin gets only the media
+folder, read-only:
+```
+/mnt/pistack-data/pistack/data/
+├── torrents/            # qBittorrent downloads (category "holyarrs" -> torrents/holyarrs)
+│   └── incomplete/      # in-progress downloads
+└── media/
+    ├── movies/
+    ├── tv/
+    └── music/
+```
+`docker-compose.yml` uses this absolute path, so change it there if your
+pistack directory is somewhere else. Create the folders before starting:
+```bash
+mkdir -p data/torrents/incomplete data/media/{movies,tv,music}
+```
+
+**1. Gluetun (ProtonVPN):**
+1. At account.proton.me -> Downloads -> WireGuard configuration, create a
+   config with **NAT-PMP (Port Forwarding)** turned on.
+2. Copy the `PrivateKey` line into `.env` as `PROTON_VPN_WIREGUARD_PRIVATE_KEY`.
+3. `docker compose up -d gluetun`, then check the public IP is Proton's, not
+   yours:
+```bash
+   docker logs gluetun | grep -iE 'public ip|port forward'
+   docker exec gluetun wget -qO- https://ipinfo.io/ip
+```
+`PORT_FORWARD_ONLY=on` picks only servers that support port forwarding. When
+gluetun gets a forwarded port, it runs `VPN_PORT_FORWARDING_UP_COMMAND`, which
+sets qBittorrent's listening port through its API (needs `QBT_API_KEY`, step 2).
+
+**2. qBittorrent:**
+1. Get the temporary admin password: `docker logs qbittorrent | grep -i password`
+2. Log in at http://192.168.0.40:8090 (user `admin`)
+3. Tools -> Options -> Web UI: set your own username and password, then
+   generate an API key. Add it to `.env` as `QBT_API_KEY` and recreate gluetun
+   (qbittorrent is recreated with it): `docker compose up -d gluetun qbittorrent`
+4. Tools -> Options -> Downloads:
+   - Default save path: `/data/torrents`
+   - "Keep incomplete torrents in": on, `/data/torrents/incomplete`. Torrents
+     move to the save path when they finish (an instant rename, same disk), so
+     HolyArrs only ever sees complete files. Don't use a path outside `/data`
+     (like qBittorrent's default `/downloads/incomplete`): it would be inside
+     the container and lost when it's recreated.
+5. Within a minute of gluetun connecting, Tools -> Options -> Connection ->
+   "Port used for incoming connections" should change to the forwarded port.
+   Confirm with `docker logs gluetun | grep 'port forwarded'`.
+6. Confirm qBittorrent is behind the VPN:
+   `docker exec qbittorrent curl -s https://ipinfo.io/ip` should print the same
+   IP as gluetun.
+
+**3. Jackett:**
+1. Access: http://192.168.0.40:9117
+2. Set an admin password at the bottom of the dashboard
+3. Add indexers (Add indexer -> search -> +)
+4. Copy the API key from the top right for HolyArrs
+
+Jackett updates itself inside the container (`AUTO_UPDATE=true`).
+
+**4. HolyArrs:**
+1. Access: http://192.168.0.40:6262. The first visit creates the owner account.
+2. Add the download client: qBittorrent, host `gluetun`, port `8090`
+   (qBittorrent lives in gluetun's network, so it's reached by gluetun's name),
+   with your qBittorrent username and password, category `holyarrs`.
+3. Add Jackett indexers as Torznab feeds. In Jackett, click "Copy Torznab Feed"
+   on an indexer and replace `192.168.0.40` with `jackett`, e.g.
+   `http://jackett:9117/api/v2.0/indexers/<indexer>/results/torznab/`, plus the
+   Jackett API key.
+4. Root folders: `/data/media/movies`, `/data/media/tv`, `/data/media/music`.
+5. Keep a copy of `holyarrs/config/holyarrs.key` somewhere safe. It encrypts
+   the secrets HolyArrs stores, and HolyArrs's own backups (in
+   `holyarrs/config/backups/`) don't include it. `auto-update.sh` adds it to
+   the weekly config backup.
+
+If you put HolyArrs behind Nginx Proxy Manager, its log asks you to set
+`HOLYARRS_TRUSTED_PROXIES` to the proxy's address so sign-in rate limits apply
+per visitor. Add it to the holyarrs `environment:` with the address the log
+names.
+
+**5. Jellyfin:**
+1. Access: http://192.168.0.40:8096 and follow the setup wizard
+2. Add libraries: Movies -> `/data/media/movies`, Shows -> `/data/media/tv`,
+   Music -> `/data/media/music`
+3. The Pi 5 has no hardware video encoder, so leave hardware transcoding off and
+   prefer clients that direct-play your files (Jellyfin's apps, Infuse, Swiftfin
+   on iOS). Software transcoding 1080p+ will struggle.
+4. Jellyfin only reads the media folder (`:ro`); HolyArrs does all the file
+   moving.
+
+**Optional `.home` names.** Nginx Proxy Manager is on `pihole_net`, so it
+can't reach these by container IP. Point the proxy hosts at the Pi instead
+(e.g. `jellyfin.home` -> `http://192.168.0.40:8096`, with **Websockets
+Support** on) and add the names to Pi-hole's Local DNS like the others.
 
 ### Uptime Kuma Setup
 
@@ -477,12 +678,23 @@ Features:
 - Backs up configs before updating (keeps the last 7)
 - Merges 4get from upstream, always keeping the ARM64 Dockerfile. If upstream
   changed their Dockerfile, the report says so, so you can review it.
+- Reports when an upstream 4get merge changed `extra/4play/page-render.js`.
+  The copy in `4play/` reads its password from `FPLAY_PASSWORD`, so it is never
+  overwritten; port any upstream changes over by hand.
+- Runs `npm update` for the 4play render server (in a `node:26-alpine`
+  container) and restarts `fourplay` if anything changed. If the update fails,
+  the previous lockfile is restored and reinstalled.
 - Rebuilds `4get-arm` whenever the image wasn't built from the repo's current
   commit, including after manual merges. A failed build reverts the merge.
 - Pulls each image separately with retries, so one failed pull only skips that
   service
 - Recreates only containers whose image or config changed, then checks that
-  every service is running
+  every service is running and none report unhealthy
+- If gluetun was recreated, also recreates qbittorrent (any service using
+  `network_mode: service:...`), since it would otherwise be left with no network
+- Backs up small app configs too: qBittorrent's settings and categories,
+  Jackett's server config and indexers, and HolyArrs's master key. Media,
+  databases and other runtime data aren't backed up.
 - Sends one email: **Homelab Update Succeeded** or **Homelab Update Failed**,
   listing only what was updated (with versions where the image provides them)
   and what failed
@@ -547,8 +759,12 @@ cd ~/pistack
 tar -czf ~/homelab-backup-$(date +%Y%m%d).tar.gz \
     --exclude='*/logs' \
     --exclude='*/*.log' \
+    --exclude='./data' \
+    --exclude='./jellyfin/cache' \
     .
 ```
+`data/` is the torrent and media library (much too big for this). Back it up
+separately if you need to.
 
 ### Restore
 ```bash
@@ -653,10 +869,30 @@ docker compose restart <service>
    (see 4play Setup, step 4). It should be green, and the URL should use port
    3131 and the current `FPLAY_PASSWORD`.
 3. "No browser available" errors from 4get mean the same thing as step 2.
-4. Links that look like `/goto?url=...` and 404 mean the running 4get image is
-   older than the repo. Compare `docker exec fourget wc -l scraper/google.php`
-   with `wc -l ~/4get/scraper/google.php`, and rebuild if they differ.
+4. Links that look like `/goto?url=...` and 404 mean the Google links were never
+   resolved. Two known causes:
+   - The fork's Google fixes aren't in the running image. `auto-update.sh`
+     stashes uncommitted changes before it builds, so **commit** fixes in
+     `../4get`, or they get left out. Compare
+     `docker exec fourget wc -l scraper/google.php` with the repo's copy.
+   - Google changed its redirect endpoints again. Fetch a token yourself:
+     `curl -sD- "https://www.google.com/goto?url=<token>"` should 302, and see
+     `resolve_share()` / `resolve_gotos()` in `scraper/google.php`.
 5. The first search right after Firefox restarts can come back empty. Try again.
+
+### qBittorrent Unreachable or Not Downloading
+
+1. `docker ps` should show gluetun as `(healthy)`. If not, see
+   `docker logs gluetun` (usually a bad `PROTON_VPN_WIREGUARD_PRIVATE_KEY`, or
+   a config made without NAT-PMP).
+2. If gluetun was recreated but qbittorrent wasn't, qbittorrent's web UI and
+   torrents go dead. Fix: `docker compose up -d --force-recreate qbittorrent`
+   (`auto-update.sh` does this on its own).
+3. Few or no peers: check that gluetun logged `port forwarded is ...` and that
+   qBittorrent's listening port matches. If it doesn't, `QBT_API_KEY` is wrong or
+   missing; the `up command` lines in `docker logs gluetun` show the response.
+4. HolyArrs can't reach qBittorrent: the host must be `gluetun`, not
+   `qbittorrent` or `localhost`.
 
 ## Support
 

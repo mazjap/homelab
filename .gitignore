@@ -17,6 +17,15 @@ linkding/
 paperless/
 immich/
 romm/
+audiobookshelf/
+gluetun/
+qbittorrent/
+holyarrs/
+jackett/
+jellyfin/
+
+# Shared torrent/media library (qBittorrent, HolyArrs, Jellyfin)
+data/
 
 # Homepage - Keep configs, ignore runtime data
 homepage/logs/

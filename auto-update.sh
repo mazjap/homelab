@@ -33,6 +33,13 @@ BACKUP_FILES=(
     4play/page-render.js
     4play/package.json
     4play/package-lock.json
+    # HolyArrs encrypts its stored secrets with this key, and its own backups
+    # don't include it
+    holyarrs/config/holyarrs.key
+    qbittorrent/qBittorrent/qBittorrent.conf
+    qbittorrent/qBittorrent/categories.json
+    jackett/Jackett/ServerConfig.json
+    jackett/Jackett/Indexers
 )
 
 DRY_RUN=false
@@ -203,13 +210,19 @@ update_4get() {
     fi
 
     if [ "$behind" -gt 0 ]; then
-        local dockerfile_changed
+        local dockerfile_changed render_changed
         dockerfile_changed=$(git log --oneline HEAD..upstream/master -- Dockerfile | wc -l)
+        # pistack/4play/page-render.js is a modified copy of this file, so it
+        # isn't updated automatically
+        render_changed=$(git log --oneline HEAD..upstream/master -- extra/4play/page-render.js | wc -l)
 
         if [ "$DRY_RUN" = true ]; then
             updated "4get" "$behind upstream commits to merge, then rebuild"
             if [ "$dockerfile_changed" -gt 0 ]; then
                 note "Upstream changed 4get's Dockerfile. Your ARM version will be kept; review with: git -C $FOURGET_DIR log -p HEAD..upstream/master -- Dockerfile"
+            fi
+            if [ "$render_changed" -gt 0 ]; then
+                note "Upstream changed 4play's page-render.js. Your copy in $PISTACK_DIR/4play won't be updated; review with: git -C $FOURGET_DIR log -p HEAD..upstream/master -- extra/4play/page-render.js"
             fi
         else
             log "4get is $behind commits behind, merging..."
@@ -217,6 +230,9 @@ update_4get() {
                 merged=true
                 if [ "$dockerfile_changed" -gt 0 ]; then
                     note "Upstream changed 4get's Dockerfile. Your ARM version was kept; review with: git -C $FOURGET_DIR log -p ${pre_merge:0:7}..upstream/master -- Dockerfile"
+                fi
+                if [ "$render_changed" -gt 0 ]; then
+                    note "Upstream changed 4play's page-render.js. Your copy in $PISTACK_DIR/4play was not updated; review with: git -C $FOURGET_DIR log -p ${pre_merge:0:7}..upstream/master -- extra/4play/page-render.js"
                 fi
             else
                 local conflicts
@@ -266,10 +282,89 @@ update_4get() {
 }
 
 # ---------------------------------------------------------------------------
+# 4play render server (node_modules is mounted into the fourplay container,
+# so pulling node:26-alpine doesn't update it)
+# ---------------------------------------------------------------------------
+
+# Run npm in a throwaway container with the same Node version fourplay uses
+npm_4play() {
+    docker run --rm -u 1000:1000 -e HOME=/tmp -v "$PISTACK_DIR/4play:/app" -w /app node:26-alpine npm "$@"
+}
+
+# Print "name old → new" for every package whose version differs between two lockfiles
+lock_changes() {
+    python3 - "$1" "$2" <<'EOF'
+import json, sys
+def versions(path):
+    packages = json.load(open(path)).get("packages", {})
+    return {k[len("node_modules/"):]: v.get("version") for k, v in packages.items() if k.startswith("node_modules/")}
+old, new = versions(sys.argv[1]), versions(sys.argv[2])
+changes = [f"{n} {old.get(n) or 'added'} → {new.get(n) or 'removed'}"
+           for n in sorted(old.keys() | new.keys()) if old.get(n) != new.get(n)]
+print(", ".join(changes))
+EOF
+}
+
+update_4play() {
+    log "Updating 4play dependencies..."
+    cd "$PISTACK_DIR" || { failed "fourplay" "pistack directory not found"; return; }
+
+    if [ "$DRY_RUN" = true ]; then
+        local out changes
+        # npm outdated exits 1 when something is outdated, so only the JSON matters
+        out=$(npm_4play outdated --all --json 2>/dev/null)
+        if ! changes=$(echo "$out" | python3 -c '
+import json, sys
+data = json.loads(sys.stdin.read() or "{}")
+changes = []
+for name, info in sorted(data.items()):
+    for i in (info if isinstance(info, list) else [info]):
+        if i.get("current") and i.get("wanted") and i["current"] != i["wanted"]:
+            changes.append(name + " " + i["current"] + " → " + i["wanted"])
+print(", ".join(sorted(set(changes))))
+'); then
+            failed "fourplay" "could not check for npm updates"
+        elif [ -n "$changes" ]; then
+            updated "fourplay" "npm: $changes"
+        else
+            log "4play dependencies are up to date"
+        fi
+        return
+    fi
+
+    local old_lock changes
+    old_lock=$(mktemp)
+    cp 4play/package-lock.json "$old_lock"
+
+    if npm_4play update --no-audit --no-fund; then
+        changes=$(lock_changes "$old_lock" 4play/package-lock.json)
+        if [ -n "$changes" ]; then
+            if docker compose restart fourplay; then
+                updated "fourplay" "npm: $changes"
+            else
+                failed "fourplay" "npm updated ($changes) but restart failed"
+            fi
+        else
+            log "4play dependencies are up to date"
+        fi
+    else
+        # Put back the previous lockfile and reinstall exactly what it lists
+        cp "$old_lock" 4play/package-lock.json
+        if npm_4play ci --no-audit --no-fund; then
+            failed "fourplay" "npm update failed, kept current dependencies"
+        else
+            failed "fourplay" "npm update failed and reinstall failed, fourplay may be broken (see $LOG_FILE)"
+        fi
+    fi
+    rm -f "$old_lock"
+}
+
+# ---------------------------------------------------------------------------
 # Docker containers
 # ---------------------------------------------------------------------------
 
 declare -A SERVICE_IMAGE
+declare -A SERVICE_NETWORK_HOST   # service -> service whose network it shares
 declare -A PULL_RESULT
 
 image_version() {
@@ -307,18 +402,43 @@ pull_image() {
     PULL_RESULT[$image]=$(echo "$out" | tail -n 1 | cut -c 1-100)
 }
 
+# A container using network_mode "service:X" (qbittorrent -> gluetun) joins X's
+# network namespace by container ID. If X was recreated, the old namespace is
+# gone and the dependent container has no network (for qbittorrent, no VPN), so
+# recreate it against the new one.
+reattach_shared_networks() {
+    local svc host cid host_cid mode
+    for svc in "${!SERVICE_NETWORK_HOST[@]}"; do
+        host=${SERVICE_NETWORK_HOST[$svc]}
+        cid=$(docker compose ps -a -q "$svc" | head -n 1)
+        host_cid=$(docker compose ps -a -q "$host" | head -n 1)
+        [ -z "$cid" ] || [ -z "$host_cid" ] && continue
+        mode=$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$cid" 2>/dev/null)
+        host_cid=$(docker inspect --format '{{.Id}}' "$host_cid" 2>/dev/null)
+        if [ "$mode" != "container:$host_cid" ]; then
+            log "$svc is attached to an old $host container, recreating it..."
+            if docker compose up -d --force-recreate --no-deps "$svc"; then
+                note "$svc was recreated to reattach it to the new $host container"
+            else
+                failed "$svc" "could not recreate it after $host changed, it may have no network"
+            fi
+        fi
+    done
+}
+
 update_containers() {
     log "Updating Docker containers..."
     cd "$PISTACK_DIR" || { failed "pistack" "directory not found"; return; }
 
-    local services=() svc image
-    while IFS=$'\t' read -r svc image; do
+    local services=() svc image network_mode
+    while IFS=$'\t' read -r svc image network_mode; do
         services+=("$svc")
         SERVICE_IMAGE[$svc]=$image
+        [[ "$network_mode" == service:* ]] && SERVICE_NETWORK_HOST[$svc]=${network_mode#service:}
     done < <(docker compose config --format json | python3 -c '
 import json, sys
 for name, svc in json.load(sys.stdin)["services"].items():
-    print(name + "\t" + svc.get("image", ""))
+    print(name + "\t" + svc.get("image", "") + "\t" + svc.get("network_mode", ""))
 ')
     CHECKED_COUNT=${#services[@]}
 
@@ -370,14 +490,20 @@ for name, svc in json.load(sys.stdin)["services"].items():
         failed "docker compose" "up -d failed, see $LOG_FILE"
     fi
 
+    reattach_shared_networks
+
     log "Waiting for services to stabilize..."
     sleep 30
 
-    local state
+    local state health
     for svc in "${services[@]}"; do
-        state=$(docker compose ps -a --format '{{.State}}' "$svc" | head -n 1)
+        cid=$(docker compose ps -a -q "$svc" | head -n 1)
+        state=$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null)
+        health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid" 2>/dev/null)
         if [ "$state" != "running" ]; then
             failed "$svc" "not running after update (state: ${state:-no container})"
+        elif [ "$health" = "unhealthy" ]; then
+            failed "$svc" "running but unhealthy after update (see: docker logs $svc)"
         fi
     done
 
@@ -397,4 +523,5 @@ fi
 
 backup_configs
 update_4get
+update_4play
 update_containers

@@ -16,6 +16,8 @@ Raspberry Pi 5 (8GB) running Docker-based homelab services.
 - Linkding
 - Romm
 - Immich
+- Audiobookshelf
+- Media: Jellyfin, HolyArrs, Jackett, qBittorrent behind Gluetun (ProtonVPN)
 
 ## Setup
 
@@ -26,6 +28,7 @@ See guide in [SETUP.md](SETUP.md)
 - Pi IP: 192.168.0.40
 - Docker Network: 10.2.0.0/24
 - VPN Network: 10.8.0.0/24
+- Media stack: Compose default network (`pistack_default`), qBittorrent inside Gluetun's network
 
 ## Evolution
 
