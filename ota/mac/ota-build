@@ -1,0 +1,359 @@
+#!/bin/bash
+# ota-build: archive an iOS app, export an installable IPA, and publish it to the
+# homelab's OTA catalog (https://$OTA_HOST) so it can be installed on the
+# iPhone from Safari, at home or over WireGuard.
+#
+# Usage (from an app's checkout or worktree):
+#   ota-build <Scheme> [options]
+#
+# Options:
+#   --workspace X.xcworkspace | --project X.xcodeproj
+#                         Otherwise the one in the current folder is used.
+#   --configuration C     Default Release.
+#   --note "text"         One line on what changed; shown in the catalog.
+#   --pr N                PR number for the label. Otherwise looked up on GitHub.
+#   --no-pr               Don't look up a PR.
+#   --method M            debugging (default) or release-testing (ad hoc).
+#   --derived-data PATH   Default: ~/OTA/DerivedData/<checkout>-<hash>.
+#   --no-upload           Build and stage the files locally only.
+#
+# Config: ~/.config/ota-build.env (or $OTA_CONFIG). See ota-build.env.example.
+#
+# Each build is uploaded to its own folder, builds/<bundle id>/<build id>/, and
+# the catalog page lists whatever is there, so parallel runs never collide.
+# meta.json goes up last: a build only appears in the catalog once it's complete.
+#
+# Written for the bash 3.2 that ships with macOS.
+
+set -euo pipefail
+umask 022
+
+CONFIG_FILE="${OTA_CONFIG:-$HOME/.config/ota-build.env}"
+# shellcheck disable=SC1090
+[[ -f "$CONFIG_FILE" ]] && source "$CONFIG_FILE"
+
+OTA_HOST="${OTA_HOST:-}"                          # e.g. apps.example.com
+OTA_SSH="${OTA_SSH:-}"                            # ota-pi (an ~/.ssh/config Host with the upload-only key)
+OTA_TEAM_ID="${OTA_TEAM_ID:-}"                    # 10-character Apple team ID
+OTA_DEVICE_UDID="${OTA_DEVICE_UDID:-}"            # optional: stop early if a profile lacks this device
+OTA_ROOT="${OTA_ROOT:-$HOME/OTA}"                 # archives, derived data, work dirs
+OTA_EXPORT_METHOD="${OTA_EXPORT_METHOD:-debugging}"
+OTA_KEEP_ARCHIVES="${OTA_KEEP_ARCHIVES:-3}"       # .xcarchive folders kept per app, for symbolicating crashes
+OTA_DERIVED_DATA_DAYS="${OTA_DERIVED_DATA_DAYS:-5}"   # delete ota-build's derived data unused this long
+OTA_MIN_FREE_GB="${OTA_MIN_FREE_GB:-15}"          # refuse to start below this much free disk
+OTA_SET_BUILD_NUMBER="${OTA_SET_BUILD_NUMBER:-1}" # 1 = override CURRENT_PROJECT_VERSION
+OTA_ICLOUD_ENV="${OTA_ICLOUD_ENV:-}"              # optional: Development or Production
+OTA_TRUST_PACKAGE_MACROS="${OTA_TRUST_PACKAGE_MACROS:-1}"  # 1 = -skipMacroValidation -skipPackagePluginValidation
+
+die() { echo "ota-build: error: $*" >&2; exit 1; }
+log() { echo "ota-build: $*" >&2; }
+xml_esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || true; }
+
+# ---------- arguments ----------
+usage="usage: ota-build <Scheme> [--workspace X | --project X] [--configuration C] [--note text] [--pr N | --no-pr] [--method debugging|release-testing] [--derived-data PATH] [--no-upload]"
+[[ $# -ge 1 && "$1" != -* ]] || die "$usage"
+ORIG_ARGS=("$@")
+SCHEME="$1"; shift
+CONTAINER_FLAG=""; CONTAINER_PATH=""
+CONFIGURATION="Release"; NOTE=""; PR=""; LOOKUP_PR=1; UPLOAD=1; DERIVED=""
+METHOD="$OTA_EXPORT_METHOD"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --workspace|--project) [[ $# -ge 2 ]] || die "$1 needs a path"; CONTAINER_FLAG="${1#-}"; CONTAINER_PATH="$2"; shift 2 ;;
+    --configuration) [[ $# -ge 2 ]] || die "$1 needs a value"; CONFIGURATION="$2"; shift 2 ;;
+    --note) [[ $# -ge 2 ]] || die "$1 needs text"; NOTE="$2"; shift 2 ;;
+    --pr) [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || die "--pr needs a number"; PR="$2"; shift 2 ;;
+    --no-pr) LOOKUP_PR=0; shift ;;
+    --method) [[ $# -ge 2 ]] || die "$1 needs a value"; METHOD="$2"; shift 2 ;;
+    --derived-data) [[ $# -ge 2 ]] || die "$1 needs a path"; DERIVED="$2"; shift 2 ;;
+    --no-upload) UPLOAD=0; shift ;;
+    -h|--help) echo "$usage"; exit 0 ;;
+    *) die "unknown argument: $1 ($usage)" ;;
+  esac
+done
+case "$METHOD" in debugging|release-testing) ;; *) die "--method must be debugging or release-testing" ;; esac
+
+[[ -n "$OTA_HOST" ]] || die "set OTA_HOST in $CONFIG_FILE"
+[[ -n "$OTA_TEAM_ID" ]] || die "set OTA_TEAM_ID in $CONFIG_FILE"
+[[ "$UPLOAD" -eq 0 || -n "$OTA_SSH" ]] || die "set OTA_SSH in $CONFIG_FILE"
+command -v xcodebuild >/dev/null || die "xcodebuild not found"
+
+if [[ -z "$CONTAINER_FLAG" ]]; then
+  WS="$(find . -maxdepth 1 -name '*.xcworkspace' | head -n 1)"
+  PJ="$(find . -maxdepth 1 -name '*.xcodeproj' | head -n 1)"
+  if [[ -n "$WS" ]]; then CONTAINER_FLAG="-workspace"; CONTAINER_PATH="$WS"
+  elif [[ -n "$PJ" ]]; then CONTAINER_FLAG="-project"; CONTAINER_PATH="$PJ"
+  else die "no .xcworkspace or .xcodeproj here; cd to the app's checkout or pass --workspace/--project"; fi
+fi
+[[ -e "$CONTAINER_PATH" ]] || die "$CONTAINER_PATH not found"
+CHECKOUT="$(cd "$(dirname "$CONTAINER_PATH")" && pwd -P)"
+
+# ---------- preflight ----------
+FREE_GB="$(df -g "$HOME" | awk 'NR==2 {print $4}')"
+[[ "$FREE_GB" -ge "$OTA_MIN_FREE_GB" ]] || die "only ${FREE_GB} GB free on the Mac (need $OTA_MIN_FREE_GB); free some space first"
+
+RSYNC_SSH="ssh -o BatchMode=yes -o ConnectTimeout=8"
+if [[ "$UPLOAD" -eq 1 ]]; then
+  /usr/bin/rsync --list-only -e "$RSYNC_SSH" "$OTA_SSH:" >/dev/null 2>&1 \
+    || die "can't reach the Pi's builds folder as $OTA_SSH (check ~/.ssh/config, the ota_upload key, and the network)"
+fi
+
+# ---------- git: branch, commit, PR ----------
+GIT_SHA="-"; GIT_FULL=""; GIT_BRANCH="-"; DIRTY=false
+if git -C "$CHECKOUT" rev-parse --git-dir >/dev/null 2>&1; then
+  GIT_FULL="$(git -C "$CHECKOUT" rev-parse HEAD)"
+  GIT_SHA="$(git -C "$CHECKOUT" rev-parse --short HEAD)"
+  [[ -z "$(git -C "$CHECKOUT" status --porcelain 2>/dev/null)" ]] || DIRTY=true
+  GIT_BRANCH="$(git -C "$CHECKOUT" symbolic-ref -q --short HEAD || true)"
+  if [[ -z "$GIT_BRANCH" ]]; then
+    # Worktrees here are on a detached HEAD: use a remote branch that points at this commit.
+    GIT_BRANCH="$(git -C "$CHECKOUT" for-each-ref --points-at HEAD --format='%(refname:short)' refs/remotes/origin \
+      | grep -v '^origin/HEAD$' | sed 's#^origin/##' | head -n 1 || true)"
+    [[ -n "$GIT_BRANCH" ]] || GIT_BRANCH="detached"
+  fi
+fi
+
+PR_TITLE=""; PR_URL=""
+if [[ "$LOOKUP_PR" -eq 1 && -n "$GIT_FULL" ]] && command -v gh >/dev/null; then
+  PR_JSON=""
+  if [[ -n "$PR" ]]; then
+    PR_JSON="$(cd "$CHECKOUT" && gh pr view "$PR" --json number,title,url --jq '"\(.number)\t\(.url)\t\(.title)"' 2>/dev/null || true)"
+  else
+    if [[ "$GIT_BRANCH" != "-" && "$GIT_BRANCH" != "detached" ]]; then
+      PR_JSON="$(cd "$CHECKOUT" && gh pr list --head "$GIT_BRANCH" --state open --limit 1 \
+        --json number,title,url --jq '.[0] | select(.) | "\(.number)\t\(.url)\t\(.title)"' 2>/dev/null || true)"
+    fi
+    if [[ -z "$PR_JSON" ]]; then
+      # Fall back to the PRs that contain this commit (only works once it's pushed).
+      PR_JSON="$(cd "$CHECKOUT" && gh api "repos/{owner}/{repo}/commits/$GIT_FULL/pulls" \
+        --jq '(map(select(.state=="open")) + .)[0] | select(.) | "\(.number)\t\(.html_url)\t\(.title)"' 2>/dev/null || true)"
+    fi
+  fi
+  if [[ -n "$PR_JSON" ]]; then
+    PR="$(printf '%s' "$PR_JSON" | cut -f1)"; PR_URL="$(printf '%s' "$PR_JSON" | cut -f2)"; PR_TITLE="$(printf '%s' "$PR_JSON" | cut -f3-)"
+  fi
+fi
+
+# ---------- names and paths ----------
+STAMP="$(date +%Y%m%d-%H%M%S)"
+BUILD_ID="$STAMP${PR:+-pr$PR}"
+BUILD_NUM="$(date +%Y%m%d).$(date +%H%M%S)"   # CFBundleVersion: numeric only, sorts by time
+SAFE_SCHEME="$(printf '%s' "$SCHEME" | tr -c 'A-Za-z0-9._-' '-')"
+WORK="$OTA_ROOT/work/$SAFE_SCHEME/$BUILD_ID"
+mkdir -p "$OTA_ROOT/work/$SAFE_SCHEME"
+mkdir "$WORK" 2>/dev/null || { sleep 1; exec "$0" "${ORIG_ARGS[@]}"; }   # same-second collision: just rerun
+ARCHIVE="$WORK/$SAFE_SCHEME.xcarchive"
+
+if [[ -z "$DERIVED" ]]; then
+  HASH="$(printf '%s' "$CHECKOUT" | shasum | cut -c1-8)"
+  DERIVED="$OTA_ROOT/DerivedData/$(printf '%s' "$(basename "$CHECKOUT")" | tr -c 'A-Za-z0-9._-' '-')-$HASH"
+fi
+mkdir -p "$DERIVED"
+touch "$DERIVED/.ota-last-used"
+
+# One archive at a time per derived-data folder (two agents in the same checkout).
+LOCK="$DERIVED/.ota-lock"
+waited=0
+until mkdir "$LOCK" 2>/dev/null; do
+  holder="$(cat "$LOCK/pid" 2>/dev/null || true)"
+  if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$LOCK"; continue; fi
+  [[ $waited -eq 0 ]] && log "another ota-build is archiving this checkout; waiting"
+  sleep 5; waited=$((waited + 5))
+  [[ $waited -lt 3600 ]] || die "gave up waiting for $LOCK after an hour"
+done
+echo $$ >"$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT
+
+log "$CONTAINER_FLAG $CONTAINER_PATH, scheme $SCHEME, $CONFIGURATION, $METHOD, build $BUILD_NUM${PR:+, PR #$PR}"
+
+# ---------- archive ----------
+log "archiving (log: $WORK/archive.log)"
+EXTRA=()
+# Nobody is at the Mac to approve package macros and plugins (Xcode's "Trust & Enable"),
+# so trust the ones the project already depends on.
+[[ "$OTA_TRUST_PACKAGE_MACROS" == "1" ]] && EXTRA=(-skipMacroValidation -skipPackagePluginValidation)
+[[ "$OTA_SET_BUILD_NUMBER" == "1" ]] && EXTRA=(${EXTRA[@]+"${EXTRA[@]}"} "CURRENT_PROJECT_VERSION=$BUILD_NUM")
+set +e
+xcodebuild archive "$CONTAINER_FLAG" "$CONTAINER_PATH" -scheme "$SCHEME" \
+  -configuration "$CONFIGURATION" -destination 'generic/platform=iOS' \
+  -archivePath "$ARCHIVE" -derivedDataPath "$DERIVED" -allowProvisioningUpdates \
+  ${EXTRA[@]+"${EXTRA[@]}"} >"$WORK/archive.log" 2>&1
+STATUS=$?
+set -e
+if [[ $STATUS -ne 0 ]]; then
+  grep -E 'error:|\*\* ARCHIVE FAILED' "$WORK/archive.log" | sort -u | tail -n 30 >&2 || true
+  die "archive failed (full log: $WORK/archive.log)"
+fi
+rm -rf "$LOCK"; trap - EXIT
+
+# ---------- export ----------
+EXPORT_OPTS="$WORK/ExportOptions.plist"
+{
+  echo '<?xml version="1.0" encoding="UTF-8"?>'
+  echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+  echo '<plist version="1.0"><dict>'
+  echo "  <key>method</key><string>$METHOD</string>"
+  echo '  <key>signingStyle</key><string>automatic</string>'
+  echo "  <key>teamID</key><string>$OTA_TEAM_ID</string>"
+  echo '  <key>thinning</key><string>&lt;none&gt;</string>'
+  echo '  <key>stripSwiftSymbols</key><true/>'
+  [[ -n "$OTA_ICLOUD_ENV" ]] && echo "  <key>iCloudContainerEnvironment</key><string>$OTA_ICLOUD_ENV</string>"
+  echo '</dict></plist>'
+} >"$EXPORT_OPTS"
+plutil -lint "$EXPORT_OPTS" >/dev/null || die "generated ExportOptions.plist is invalid"
+
+log "exporting (log: $WORK/export.log)"
+set +e
+xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$WORK/export" \
+  -exportOptionsPlist "$EXPORT_OPTS" -allowProvisioningUpdates >"$WORK/export.log" 2>&1
+STATUS=$?
+set -e
+if [[ $STATUS -ne 0 ]]; then
+  grep -E 'error:|EXPORT FAILED' "$WORK/export.log" | sort -u | tail -n 30 >&2 || true
+  die "export failed (full log: $WORK/export.log)"
+fi
+IPA_SRC="$(find "$WORK/export" -maxdepth 1 -name '*.ipa' | head -n 1)"
+[[ -n "$IPA_SRC" ]] || die "export produced no .ipa (see $WORK/export.log)"
+
+# ---------- metadata from the archive ----------
+AINFO="$ARCHIVE/Info.plist"
+BUNDLE_ID="$(plist_get "$AINFO" ApplicationProperties:CFBundleIdentifier)"
+VERSION="$(plist_get "$AINFO" ApplicationProperties:CFBundleShortVersionString)"
+BUILD="$(plist_get "$AINFO" ApplicationProperties:CFBundleVersion)"
+APP_REL="$(plist_get "$AINFO" ApplicationProperties:ApplicationPath)"
+APP_INFO="$ARCHIVE/Products/$APP_REL/Info.plist"
+TITLE="$(plist_get "$APP_INFO" CFBundleDisplayName)"
+[[ -n "$TITLE" ]] || TITLE="$(plist_get "$APP_INFO" CFBundleName)"
+[[ -n "$TITLE" ]] || TITLE="$SCHEME"
+[[ -n "$BUNDLE_ID" && -n "$VERSION" ]] || die "couldn't read the bundle ID or version from $AINFO"
+[[ "$BUNDLE_ID" =~ ^[A-Za-z0-9.-]+$ ]] || die "unexpected bundle ID: $BUNDLE_ID"
+
+# ---------- every embedded profile must list the phone ----------
+PROV_DIR="$WORK/profiles"; mkdir -p "$PROV_DIR"
+(cd "$PROV_DIR" && unzip -q -o "$IPA_SRC" '*embedded.mobileprovision' 2>/dev/null) || true
+PROFILES="$(find "$PROV_DIR" -name embedded.mobileprovision)"
+[[ -n "$PROFILES" ]] || die "the IPA has no embedded provisioning profile"
+SIGNING=""
+while IFS= read -r prov; do
+  security cms -D -i "$prov" >"$prov.plist" 2>/dev/null || die "couldn't decode $prov"
+  if [[ -z "$SIGNING" ]]; then
+    if [[ "$(plist_get "$prov.plist" Entitlements:get-task-allow)" == "true" ]]; then SIGNING="development"; else SIGNING="ad hoc"; fi
+  fi
+  if [[ -n "$OTA_DEVICE_UDID" ]] && ! plutil -extract ProvisionedDevices xml1 -o - "$prov.plist" 2>/dev/null | grep -qi "$OTA_DEVICE_UDID"; then
+    die "profile '$(plist_get "$prov.plist" Name)' doesn't list device $OTA_DEVICE_UDID. Open the project in Xcode once (or register the device) and rerun."
+  fi
+done <<<"$PROFILES"
+
+# ---------- stage the build folder ----------
+STAGE="$WORK/upload"
+OUT="$STAGE/$BUNDLE_ID/$BUILD_ID"
+mkdir -p "$OUT"
+mv "$IPA_SRC" "$OUT/app.ipa"
+rm -rf "$WORK/export" "$PROV_DIR"
+SIZE="$(stat -f %z "$OUT/app.ipa")"
+
+BASE_URL="https://$OTA_HOST/builds/$BUNDLE_ID/$BUILD_ID"
+cat >"$OUT/manifest.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>items</key>
+  <array>
+    <dict>
+      <key>assets</key>
+      <array>
+        <dict>
+          <key>kind</key><string>software-package</string>
+          <key>url</key><string>$(xml_esc "$BASE_URL/app.ipa")</string>
+        </dict>
+      </array>
+      <key>metadata</key>
+      <dict>
+        <key>bundle-identifier</key><string>$(xml_esc "$BUNDLE_ID")</string>
+        <key>bundle-version</key><string>$(xml_esc "$VERSION")</string>
+        <key>kind</key><string>software</string>
+        <key>title</key><string>$(xml_esc "$TITLE ${PR:+PR $PR }($BUILD)")</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>
+EOF
+plutil -lint "$OUT/manifest.plist" >/dev/null || die "generated manifest.plist is invalid"
+
+# meta.json for the catalog page, built as a plist and converted (no quoting by hand).
+META="$WORK/meta.plist"
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict/></plist>' >"$META"
+plutil -insert app -string "$TITLE" "$META"
+plutil -insert bundle_id -string "$BUNDLE_ID" "$META"
+plutil -insert version -string "$VERSION" "$META"
+plutil -insert build -string "$BUILD" "$META"
+plutil -insert build_id -string "$BUILD_ID" "$META"
+plutil -insert scheme -string "$SCHEME" "$META"
+plutil -insert configuration -string "$CONFIGURATION" "$META"
+plutil -insert signing -string "$SIGNING" "$META"
+plutil -insert date -string "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$META"
+plutil -insert branch -string "$GIT_BRANCH" "$META"
+plutil -insert sha -string "$GIT_SHA" "$META"
+plutil -insert dirty -bool "$DIRTY" "$META"
+plutil -insert size_bytes -integer "$SIZE" "$META"
+[[ -n "$NOTE" ]] && plutil -insert note -string "$NOTE" "$META"
+if [[ -n "$PR" ]]; then
+  plutil -insert pr -integer "$PR" "$META"
+  [[ -n "$PR_URL" ]] && plutil -insert pr_url -string "$PR_URL" "$META"
+  [[ -n "$PR_TITLE" ]] && plutil -insert pr_title -string "$PR_TITLE" "$META"
+fi
+plutil -convert json -o "$OUT/meta.json" "$META"
+rm -f "$META"
+
+# ---------- keep the archive for symbolication; prune old ones ----------
+ARCHIVES="$OTA_ROOT/archives/$BUNDLE_ID"
+mkdir -p "$ARCHIVES"
+mv "$ARCHIVE" "$ARCHIVES/$BUILD_ID.xcarchive"
+ARCHIVE="$ARCHIVES/$BUILD_ID.xcarchive"
+ls -1 "$ARCHIVES" | sort -r | tail -n +"$((OTA_KEEP_ARCHIVES + 1))" | while read -r old; do
+  if [[ -n "$old" ]]; then rm -rf "${ARCHIVES:?}/$old"; fi
+done
+# Derived data folders ota-build made that haven't been used in a while.
+find "$OTA_ROOT/DerivedData" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | while read -r dd; do
+  if [[ -f "$dd/.ota-last-used" && -z "$(find "$dd/.ota-last-used" -mtime -"$OTA_DERIVED_DATA_DAYS")" && ! -d "$dd/.ota-lock" ]]; then
+    rm -rf "$dd"
+  fi
+done
+# Work folders (logs) older than two weeks.
+find "$OTA_ROOT/work" -mindepth 2 -maxdepth 2 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+
+INSTALL_LINK="itms-services://?action=download-manifest&url=$BASE_URL/manifest.plist"
+LABEL="$TITLE $VERSION ($BUILD)${PR:+ PR #$PR}"
+
+# ---------- upload ----------
+if [[ "$UPLOAD" -eq 1 ]]; then
+  log "uploading $(du -h "$OUT/app.ipa" | awk '{print $1}') to $OTA_SSH"
+  # Everything but meta.json first, then meta.json, so the catalog never lists a half-uploaded build.
+  /usr/bin/rsync -a -e "$RSYNC_SSH" --exclude meta.json "$STAGE/" "$OTA_SSH:" || die "upload failed (files are in $STAGE)"
+  /usr/bin/rsync -a -e "$RSYNC_SSH" "$STAGE/" "$OTA_SSH:" || die "upload of meta.json failed (files are in $STAGE)"
+  rm -rf "$STAGE"
+
+  # Check the whole chain the phone will use: DNS, NPM, the certificate, nginx's content types.
+  ct() { curl -fsSI --max-time 15 "$1" 2>/dev/null | tr -d '\r' | awk -F': ' 'tolower($1)=="content-type"{print $2}'; }
+  CT_PLIST="$(ct "$BASE_URL/manifest.plist" || true)"; CT_IPA="$(ct "$BASE_URL/app.ipa" || true)"
+  if [[ "$CT_PLIST" == text/xml* && "$CT_IPA" == application/octet-stream* ]]; then
+    log "verified over HTTPS: manifest is $CT_PLIST, IPA is $CT_IPA"
+  else
+    log "warning: HTTPS check didn't pass (manifest: '${CT_PLIST:-no response}', IPA: '${CT_IPA:-no response}'). Check the NPM proxy host for $OTA_HOST."
+  fi
+else
+  log "not uploaded; staged in $STAGE"
+fi
+
+echo "BUILD_ID=$BUILD_ID"
+echo "APP=$LABEL $BUNDLE_ID"
+echo "SIGNING=$SIGNING"
+echo "SOURCE=$GIT_BRANCH@$GIT_SHA$([[ "$DIRTY" == true ]] && echo ' +uncommitted')"
+[[ -n "$PR_URL" ]] && echo "PR=$PR_URL"
+echo "CATALOG_URL=https://$OTA_HOST/#app-$(printf '%s' "$BUNDLE_ID" | tr -c 'A-Za-z0-9_-' '-')"
+echo "INSTALL_LINK=$INSTALL_LINK"
+echo "ARCHIVE=$ARCHIVE"
+echo "LOGS=$WORK"

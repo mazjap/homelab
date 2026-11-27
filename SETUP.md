@@ -179,6 +179,7 @@ docker ps
 | RomM DB             | 10.2.0.24 | -             | 3306          | N/A (internal)           |
 | 4play               | 10.2.0.25 | 127.0.0.1:3131 | 3030, 3000   | N/A (see 4play Setup)    |
 | Audiobookshelf      | 10.2.0.26 | 13378         | 80            | http://audiobooks.home   |
+| OTA builds (ota-web) | 10.2.0.27 | -            | 80            | https://apps.example.com (OTA_HOST in .env) |
 
 The media stack runs on Compose's default network (`pistack_default`), not
 `pihole_net`, so it has no fixed IPs. Containers on it reach each other by

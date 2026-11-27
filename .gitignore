@@ -79,3 +79,6 @@ temp/
 
 # 4play render server deps
 4play/node_modules/
+
+# OTA test builds (uploaded IPAs); the page and nginx config in ota/ are tracked
+ota/builds/
