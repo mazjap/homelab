@@ -5,6 +5,12 @@
 #
 # Usage (from an app's checkout or worktree):
 #   ota-build <Scheme> [options]
+#   ota-build --refresh [--dry-run]
+#
+# --refresh updates every app's prs.json on the Pi (PR titles and whether they're
+# open, merged or closed, from GitHub) and deletes the builds of PRs that closed
+# more than OTA_CLOSED_PR_DAYS ago. A LaunchAgent runs it hourly; every build
+# also refreshes its own app.
 #
 # Options:
 #   --workspace X.xcworkspace | --project X.xcodeproj
@@ -44,14 +50,84 @@ OTA_MIN_FREE_GB="${OTA_MIN_FREE_GB:-15}"          # refuse to start below this m
 OTA_SET_BUILD_NUMBER="${OTA_SET_BUILD_NUMBER:-1}" # 1 = override CURRENT_PROJECT_VERSION
 OTA_ICLOUD_ENV="${OTA_ICLOUD_ENV:-}"              # optional: Development or Production
 OTA_TRUST_PACKAGE_MACROS="${OTA_TRUST_PACKAGE_MACROS:-1}"  # 1 = -skipMacroValidation -skipPackagePluginValidation
+OTA_CLOSED_PR_DAYS="${OTA_CLOSED_PR_DAYS:-30}"    # delete a merged or closed PR's builds this long after it closed
+OTA_MAX_PARALLEL="${OTA_MAX_PARALLEL:-2}"         # archives running at once across the Mac
 
 die() { echo "ota-build: error: $*" >&2; exit 1; }
 log() { echo "ota-build: $*" >&2; }
 xml_esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || true; }
+RSYNC_SSH="ssh -o BatchMode=yes -o ConnectTimeout=8"
+
+# Names of the entries in a folder on the Pi ("" = the builds root).
+remote_ls() {
+  /usr/bin/rsync --list-only -e "$RSYNC_SSH" "$OTA_SSH:$1" 2>/dev/null | awk '$NF != "." {print $NF}'
+}
+
+# refresh_app <bundle id> [owner/repo] [dry-run 0|1]
+# Writes <bundle id>/prs.json on the Pi from GitHub, and deletes the folders of
+# builds whose PR closed more than OTA_CLOSED_PR_DAYS ago.
+refresh_app() {
+  local bundle="$1" repo="${2:-}" dry="${3:-0}" tmp ids nums dir out json expired
+  [[ "$bundle" =~ ^[A-Za-z0-9.-]+$ ]] || return 0
+  ids="$(remote_ls "$bundle/" | grep -E '^[0-9]{8}-[0-9]{6}(-pr[0-9]+)?$' || true)"
+  nums="$(printf '%s\n' "$ids" | sed -nE 's/.*-pr([0-9]+)$/\1/p' | sort -un | paste -sd, -)"
+  [[ -n "$nums" ]] || return 0
+  tmp="$(mktemp -d)"
+  if [[ -z "$repo" ]]; then
+    # Older builds have no "repo" field: take it from the newest PR build's pr_url.
+    dir="$(printf '%s\n' "$ids" | grep -- '-pr' | sort -r | head -n 1)"
+    if /usr/bin/rsync -e "$RSYNC_SSH" "$OTA_SSH:$bundle/$dir/meta.json" "$tmp/meta.json" 2>/dev/null; then
+      repo="$(plutil -extract repo raw -o - "$tmp/meta.json" 2>/dev/null || true)"
+      [[ -n "$repo" ]] || repo="$(plutil -extract pr_url raw -o - "$tmp/meta.json" 2>/dev/null | sed -nE 's#^https://github.com/([^/]+/[^/]+)/pull/.*#\1#p')"
+    fi
+  fi
+  if [[ -z "$repo" ]] || ! command -v gh >/dev/null; then rm -rf "$tmp"; return 0; fi
+  # Line 1: prs.json. Line 2: PR numbers whose builds have expired.
+  out="$(gh pr list -R "$repo" --state all --limit 1000 --json number,title,state,url,closedAt --jq "
+    [$nums] as \$want | (now - $OTA_CLOSED_PR_DAYS * 86400) as \$cutoff
+    | map(select(.number as \$n | \$want | index(\$n)))
+    | ({repo: \"$repo\", updated: (now | todate), keep_days: $OTA_CLOSED_PR_DAYS,
+        prs: (map({key: (.number | tostring), value: {title, state, url, closed_at: .closedAt}}) | from_entries)} | tojson),
+      (map(select(.state != \"OPEN\" and .closedAt != null and (.closedAt | fromdate) < \$cutoff) | .number) | map(tostring) | join(\" \"))
+  " 2>/dev/null)" || { rm -rf "$tmp"; log "warning: couldn't read $repo's PRs from GitHub"; return 0; }
+  json="$(printf '%s\n' "$out" | sed -n 1p)"; expired="$(printf '%s\n' "$out" | sed -n 2p)"
+  if [[ -n "$expired" ]]; then
+    local filters=() n d
+    for n in $expired; do
+      for d in $(printf '%s\n' "$ids" | grep -E -- "-pr$n\$" || true); do
+        filters+=(--include="/$d/" --include="/$d/**")
+        log "$bundle: deleting $d (PR #$n closed more than $OTA_CLOSED_PR_DAYS days ago)"
+      done
+    done
+    if [[ "$dry" -eq 0 && ${#filters[@]} -gt 0 ]]; then
+      mkdir -p "$tmp/empty"
+      /usr/bin/rsync -r --delete -e "$RSYNC_SSH" "${filters[@]}" --exclude='*' "$tmp/empty/" "$OTA_SSH:$bundle/" \
+        || log "warning: couldn't delete expired builds of $bundle"
+    fi
+  fi
+  if [[ "$dry" -eq 1 ]]; then
+    log "$bundle: would write prs.json: $json"
+  else
+    mkdir -p "$tmp/up/$bundle"
+    printf '%s\n' "$json" >"$tmp/up/$bundle/prs.json"
+    /usr/bin/rsync -r -e "$RSYNC_SSH" "$tmp/up/" "$OTA_SSH:" || log "warning: couldn't upload $bundle/prs.json"
+  fi
+  rm -rf "$tmp"
+}
+
+if [[ "${1:-}" == "--refresh" ]]; then
+  [[ -n "$OTA_SSH" ]] || die "set OTA_SSH in $CONFIG_FILE"
+  DRY=0; [[ "${2:-}" == "--dry-run" ]] && DRY=1
+  APPS="$(remote_ls "")" || die "can't reach the Pi's builds folder as $OTA_SSH"
+  for app in $APPS; do refresh_app "$app" "" "$DRY"; done
+  log "refreshed $(printf '%s\n' "$APPS" | grep -c . || true) app(s) at $(date '+%Y-%m-%d %H:%M')"
+  exit 0
+fi
 
 # ---------- arguments ----------
-usage="usage: ota-build <Scheme> [--workspace X | --project X] [--configuration C] [--note text] [--pr N | --no-pr] [--method debugging|release-testing] [--derived-data PATH] [--no-upload]"
+usage="usage: ota-build <Scheme> [--workspace X | --project X] [--configuration C] [--note text] [--pr N | --no-pr] [--method debugging|release-testing] [--derived-data PATH] [--no-upload]
+       ota-build --refresh [--dry-run]"
 [[ $# -ge 1 && "$1" != -* ]] || die "$usage"
 ORIG_ARGS=("$@")
 SCHEME="$1"; shift
@@ -93,7 +169,6 @@ CHECKOUT="$(cd "$(dirname "$CONTAINER_PATH")" && pwd -P)"
 FREE_GB="$(df -g "$HOME" | awk 'NR==2 {print $4}')"
 [[ "$FREE_GB" -ge "$OTA_MIN_FREE_GB" ]] || die "only ${FREE_GB} GB free on the Mac (need $OTA_MIN_FREE_GB); free some space first"
 
-RSYNC_SSH="ssh -o BatchMode=yes -o ConnectTimeout=8"
 if [[ "$UPLOAD" -eq 1 ]]; then
   /usr/bin/rsync --list-only -e "$RSYNC_SSH" "$OTA_SSH:" >/dev/null 2>&1 \
     || die "can't reach the Pi's builds folder as $OTA_SSH (check ~/.ssh/config, the ota_upload key, and the network)"
@@ -114,7 +189,10 @@ if git -C "$CHECKOUT" rev-parse --git-dir >/dev/null 2>&1; then
   fi
 fi
 
-PR_TITLE=""; PR_URL=""
+PR_TITLE=""; PR_URL=""; REPO=""
+if [[ -n "$GIT_FULL" ]] && command -v gh >/dev/null; then
+  REPO="$(cd "$CHECKOUT" && gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)"
+fi
 if [[ "$LOOKUP_PR" -eq 1 && -n "$GIT_FULL" ]] && command -v gh >/dev/null; then
   PR_JSON=""
   if [[ -n "$PR" ]]; then
@@ -163,7 +241,27 @@ until mkdir "$LOCK" 2>/dev/null; do
   [[ $waited -lt 3600 ]] || die "gave up waiting for $LOCK after an hour"
 done
 echo $$ >"$LOCK/pid"
-trap 'rm -rf "$LOCK"' EXIT
+SLOT=""
+trap 'rm -rf "$LOCK" ${SLOT:+"$SLOT"}' EXIT
+
+# At most OTA_MAX_PARALLEL archives across the Mac (CPU, and derived data on a tight disk).
+mkdir -p "$OTA_ROOT/locks"
+waited=0
+while [[ -z "$SLOT" ]]; do
+  i=1
+  while [[ $i -le $OTA_MAX_PARALLEL ]]; do
+    s="$OTA_ROOT/locks/slot-$i"
+    if mkdir "$s" 2>/dev/null; then echo $$ >"$s/pid"; SLOT="$s"; break; fi
+    holder="$(cat "$s/pid" 2>/dev/null || true)"
+    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$s"; continue; fi
+    i=$((i + 1))
+  done
+  if [[ -z "$SLOT" ]]; then
+    [[ $waited -eq 0 ]] && log "$OTA_MAX_PARALLEL other builds are archiving; waiting for a free slot"
+    sleep 5; waited=$((waited + 5))
+    [[ $waited -lt 7200 ]] || die "gave up waiting for a build slot after two hours"
+  fi
+done
 
 log "$CONTAINER_FLAG $CONTAINER_PATH, scheme $SCHEME, $CONFIGURATION, $METHOD, build $BUILD_NUM${PR:+, PR #$PR}"
 
@@ -185,7 +283,7 @@ if [[ $STATUS -ne 0 ]]; then
   grep -E 'error:|\*\* ARCHIVE FAILED' "$WORK/archive.log" | sort -u | tail -n 30 >&2 || true
   die "archive failed (full log: $WORK/archive.log)"
 fi
-rm -rf "$LOCK"; trap - EXIT
+rm -rf "$LOCK" "$SLOT"; trap - EXIT
 
 # ---------- export ----------
 EXPORT_OPTS="$WORK/ExportOptions.plist"
@@ -299,6 +397,7 @@ plutil -insert branch -string "$GIT_BRANCH" "$META"
 plutil -insert sha -string "$GIT_SHA" "$META"
 plutil -insert dirty -bool "$DIRTY" "$META"
 plutil -insert size_bytes -integer "$SIZE" "$META"
+[[ -n "$REPO" ]] && plutil -insert repo -string "$REPO" "$META"
 [[ -n "$NOTE" ]] && plutil -insert note -string "$NOTE" "$META"
 if [[ -n "$PR" ]]; then
   plutil -insert pr -integer "$PR" "$META"
@@ -335,6 +434,8 @@ if [[ "$UPLOAD" -eq 1 ]]; then
   /usr/bin/rsync -a -e "$RSYNC_SSH" --exclude meta.json "$STAGE/" "$OTA_SSH:" || die "upload failed (files are in $STAGE)"
   /usr/bin/rsync -a -e "$RSYNC_SSH" "$STAGE/" "$OTA_SSH:" || die "upload of meta.json failed (files are in $STAGE)"
   rm -rf "$STAGE"
+  # PR titles and states for the catalog, and cleanup of long-closed PRs' builds.
+  refresh_app "$BUNDLE_ID" "$REPO" 0 || log "warning: couldn't refresh $BUNDLE_ID/prs.json"
 
   # Check the whole chain the phone will use: DNS, NPM, the certificate, nginx's content types.
   ct() { curl -fsSI --max-time 15 "$1" 2>/dev/null | tr -d '\r' | awk -F': ' 'tolower($1)=="content-type"{print $2}'; }

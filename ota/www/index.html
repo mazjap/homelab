@@ -9,20 +9,24 @@
 <title>Test Builds</title>
 <!--
   The catalog of OTA test builds. It reads nginx's JSON directory listings:
-    /builds/                       one folder per app (bundle ID)
-    /builds/<bundle id>/           one folder per build, named YYYYMMDD-HHMMSS[-prN]
+    /builds/                        one folder per app (bundle ID)
+    /builds/<bundle id>/            one folder per build, named YYYYMMDD-HHMMSS[-prN]
     /builds/<bundle id>/<id>/meta.json
+    /builds/<bundle id>/prs.json    PR titles and states from GitHub (ota-build --refresh)
   A build appears once its meta.json exists (ota-build uploads it last).
+  Layout: app -> PR (or branch) -> builds, newest first at every level.
 -->
 <style>
 :root {
   --bg: #f2f2f7; --card: #ffffff; --text: #111114; --muted: #6c6c72; --line: #e3e3e8;
   --accent: #0a66ff; --accent-text: #ffffff; --chip: #e9e9ee; --warn: #b25b00;
+  --merged: #7a3ed6; --closed: #c0392b;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #000000; --card: #1c1c1e; --text: #f2f2f5; --muted: #98989f; --line: #2c2c2e;
     --accent: #3b82ff; --accent-text: #ffffff; --chip: #2c2c2e; --warn: #ffb35c;
+    --merged: #b08cff; --closed: #ff7a6b;
   }
 }
 * { box-sizing: border-box; }
@@ -38,23 +42,38 @@ h1 { font-size: 28px; margin: 0; letter-spacing: -0.02em; }
 .refresh { background: none; border: 0; color: var(--accent); font: inherit; padding: 6px 0; cursor: pointer; }
 nav { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 10px; }
 nav a { flex: none; background: var(--chip); color: var(--text); text-decoration: none; padding: 6px 12px; border-radius: 999px; font-size: 14px; }
-section { margin: 18px 0 26px; scroll-margin-top: 12px; }
-h2 { font-size: 20px; margin: 0 0 2px; }
-.bundle { color: var(--muted); font-size: 13px; margin-bottom: 10px; word-break: break-all; }
-.card { background: var(--card); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px; }
+section.app { margin: 18px 0 30px; scroll-margin-top: 12px; }
+h2 { font-size: 22px; margin: 0 0 2px; letter-spacing: -0.01em; }
+.bundle { color: var(--muted); font-size: 13px; margin-bottom: 12px; word-break: break-all; }
+
+.group { background: var(--card); border-radius: 14px; margin-bottom: 12px; overflow: hidden; }
+.ghead { padding: 12px 16px 10px; border-bottom: 1px solid var(--line); }
+.gtitle { font-weight: 600; font-size: 16px; }
+.gtitle a { color: inherit; text-decoration: none; }
+.gtitle .num { color: var(--accent); }
+.gsub { color: var(--muted); font-size: 13px; margin-top: 2px; word-break: break-word; }
+.badge { display: inline-block; font-size: 12px; font-weight: 600; border-radius: 6px; padding: 1px 7px; margin-left: 6px; vertical-align: 1px; color: #fff; }
+.badge.MERGED { background: var(--merged); }
+.badge.CLOSED { background: var(--closed); }
+
+.build { padding: 12px 16px; border-top: 1px solid var(--line); }
+.build:first-of-type { border-top: 0; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.title { font-weight: 600; font-size: 17px; }
-.label { display: inline-block; font-size: 13px; font-weight: 600; background: var(--chip); border-radius: 6px; padding: 1px 7px; margin-left: 6px; vertical-align: 2px; }
-.latest { background: var(--accent); color: var(--accent-text); }
-.meta { color: var(--muted); font-size: 13px; margin-top: 4px; word-break: break-word; }
-.meta a { color: inherit; }
+.when { font-weight: 600; font-size: 15px; }
+.latest { display: inline-block; font-size: 12px; font-weight: 600; background: var(--accent); color: var(--accent-text); border-radius: 6px; padding: 1px 7px; margin-left: 6px; vertical-align: 1px; }
+.meta { color: var(--muted); font-size: 13px; margin-top: 3px; word-break: break-word; }
 .dirty { color: var(--warn); }
-.note { margin-top: 8px; white-space: pre-wrap; }
+.note { margin-top: 6px; font-size: 15px; white-space: pre-wrap; }
 a.install {
-  flex: none; display: inline-block; padding: 8px 18px; border-radius: 999px;
+  flex: none; display: inline-block; padding: 7px 16px; border-radius: 999px;
   background: var(--accent); color: var(--accent-text); text-decoration: none; font-weight: 600; font-size: 15px;
 }
-.older { background: none; border: 0; color: var(--accent); font: inherit; font-size: 15px; padding: 4px 0; cursor: pointer; }
+.older { display: block; width: 100%; text-align: left; background: none; border: 0; border-top: 1px solid var(--line);
+  color: var(--accent); font: inherit; font-size: 15px; padding: 10px 16px; cursor: pointer; }
+
+details.closed { margin-top: 4px; }
+details.closed > summary { cursor: pointer; color: var(--muted); font-size: 15px; padding: 6px 0 10px; list-style-position: inside; }
+details.closed .group { opacity: 0.85; }
 .empty, .error { color: var(--muted); padding: 24px 0; }
 .error { color: var(--warn); }
 </style>
@@ -69,7 +88,7 @@ a.install {
   <div id="list"><p class="empty">Loading…</p></div>
 </main>
 <script>
-const SHOWN = 5;          // builds shown per app before "Show older"
+const SHOWN = 3;          // builds shown per PR before "Show older"
 const listEl = document.getElementById('list');
 const navEl = document.getElementById('apps');
 
@@ -82,19 +101,17 @@ function el(tag, attrs, ...kids) {
   for (const k of kids.flat()) if (k != null && k !== '') e.append(k instanceof Node ? k : String(k));
   return e;
 }
+const sep = (arr) => arr.filter(x => x != null && x !== '').flatMap((x, i) => i ? [' · ', x] : [x]);
 
-async function listDirs(path) {
+async function getJSON(path) {
   const r = await fetch(path, { cache: 'no-store' });
   if (!r.ok) throw new Error(path + ': HTTP ' + r.status);
-  return (await r.json()).filter(x => x.type === 'directory').map(x => x.name);
+  return r.json();
 }
-
-async function getMeta(app, id) {
-  try {
-    const r = await fetch(`/builds/${app}/${id}/meta.json`, { cache: 'no-store' });
-    return r.ok ? { ...(await r.json()), _app: app, _id: id } : null;
-  } catch { return null; }
+async function listDirs(path) {
+  return (await getJSON(path)).filter(x => x.type === 'directory').map(x => x.name);
 }
+async function tryJSON(path) { try { return await getJSON(path); } catch { return null; } }
 
 // Fetch with a small concurrency limit so a long history doesn't flood the Pi.
 async function mapLimit(items, n, fn) {
@@ -105,49 +122,91 @@ async function mapLimit(items, n, fn) {
   return out;
 }
 
-function fmtDate(iso) {
+function fmtWhen(iso) {
   const d = new Date(iso);
-  if (isNaN(d)) return iso || '';
-  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  return isNaN(d) ? (iso || '') : d.toLocaleString(undefined, { dateStyle: 'long', timeStyle: 'short' });
 }
-
+function fmtDay(d) { return d.toLocaleDateString(undefined, { month: 'long', day: 'numeric' }); }
 function fmtSize(bytes) {
   if (!bytes) return '';
   return bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + ' GB' : (bytes / 1e6).toFixed(1) + ' MB';
 }
 
-function card(b, isLatest) {
+function buildRow(b, isLatest) {
   const manifest = `${location.origin}/builds/${b._app}/${b._id}/manifest.plist`;
   const install = 'itms-services://?action=download-manifest&url=' + manifest;
-  const label = b.pr ? `PR #${b.pr}` : (b.branch || '');
-  const ref = [];
-  if (b.pr && b.pr_url) ref.push(el('a', { href: b.pr_url }, b.pr_title ? `#${b.pr} ${b.pr_title}` : `PR #${b.pr}`));
-  if (b.branch && b.branch !== '-') ref.push(b.branch);
-  if (b.sha && b.sha !== '-') ref.push(el('span', { class: b.dirty ? 'dirty' : null }, b.sha + (b.dirty ? ' +uncommitted' : '')));
-  const sep = (arr) => arr.flatMap((x, i) => i ? [' · ', x] : [x]);
-  return el('div', { class: 'card' },
+  const sha = b.sha && b.sha !== '-' ? el('span', { class: b.dirty ? 'dirty' : null }, b.sha + (b.dirty ? ' +uncommitted' : '')) : null;
+  return el('div', { class: 'build' },
     el('div', { class: 'row' },
       el('div', {},
-        el('span', { class: 'title' }, `${b.version} (${b.build})`),
-        label ? el('span', { class: 'label' + (isLatest ? ' latest' : '') }, isLatest ? `Latest · ${label}` : label)
-              : (isLatest ? el('span', { class: 'label latest' }, 'Latest') : null)),
+        el('span', { class: 'when' }, fmtWhen(b.date)),
+        isLatest ? el('span', { class: 'latest' }, 'Latest') : null),
       el('a', { class: 'install', href: install }, 'Install')),
-    el('div', { class: 'meta' }, sep([fmtDate(b.date), fmtSize(b.size_bytes), b.signing].filter(Boolean))),
-    ref.length ? el('div', { class: 'meta' }, sep(ref)) : null,
+    el('div', { class: 'meta' }, sep([`${b.version} (${b.build})`, sha, fmtSize(b.size_bytes), b.signing])),
     b.note ? el('div', { class: 'note' }, b.note) : null);
 }
 
-function appSection(app, builds) {
-  const name = builds[0].app || app;
-  const anchor = 'app-' + app.replace(/[^A-Za-z0-9_-]/g, '-');
-  const sec = el('section', { id: anchor }, el('h2', {}, name), el('div', { class: 'bundle' }, app));
-  builds.slice(0, SHOWN).forEach((b, i) => sec.append(card(b, i === 0)));
-  if (builds.length > SHOWN) {
-    const rest = builds.slice(SHOWN);
-    const btn = el('button', { class: 'older', type: 'button' }, `Show ${rest.length} older build${rest.length > 1 ? 's' : ''}`);
-    btn.onclick = () => { rest.forEach(b => sec.insertBefore(card(b, false), btn)); btn.remove(); };
-    sec.append(btn);
+function groupCard(g, keepDays) {
+  const card = el('div', { class: 'group' });
+  let title;
+  if (g.pr) {
+    const label = [el('span', { class: 'num' }, `PR #${g.pr}`), g.title ? ` · ${g.title}` : ''];
+    title = el('div', { class: 'gtitle' }, g.url ? el('a', { href: g.url }, label) : label,
+      g.state !== 'OPEN' ? el('span', { class: 'badge ' + g.state }, g.state === 'MERGED' ? 'Merged' : 'Closed') : null);
+  } else {
+    title = el('div', { class: 'gtitle' }, g.branch === '-' || !g.branch ? 'No branch' : `Branch ${g.branch}`);
   }
+  const count = `${g.builds.length} build${g.builds.length > 1 ? 's' : ''}`;
+  let removal = null;
+  if (g.closedAt && keepDays) {
+    const gone = new Date(new Date(g.closedAt).getTime() + keepDays * 86400e3);
+    removal = `removed ${fmtDay(gone)}`;
+  }
+  card.append(el('div', { class: 'ghead' }, title,
+    el('div', { class: 'gsub' }, sep([g.pr && g.branch && g.branch !== '-' ? g.branch : null, count, removal]))));
+  g.builds.slice(0, SHOWN).forEach((b, i) => card.append(buildRow(b, i === 0)));
+  if (g.builds.length > SHOWN) {
+    const rest = g.builds.slice(SHOWN);
+    const btn = el('button', { class: 'older', type: 'button' }, `Show ${rest.length} older build${rest.length > 1 ? 's' : ''}`);
+    btn.onclick = () => { rest.forEach(b => card.insertBefore(buildRow(b, false), btn)); btn.remove(); };
+    card.append(btn);
+  }
+  return card;
+}
+
+// Group one app's builds (newest first) by PR, or by branch when there's no PR.
+function groupBuilds(metas, prs) {
+  const groups = new Map();
+  for (const b of metas) {
+    const key = b.pr ? 'pr' + b.pr : 'branch:' + (b.branch || '-');
+    if (!groups.has(key)) {
+      const info = (b.pr && prs && prs.prs && prs.prs[String(b.pr)]) || {};
+      groups.set(key, {
+        pr: b.pr || null, branch: b.branch, builds: [],
+        title: info.title || b.pr_title || '', url: info.url || b.pr_url || '',
+        state: info.state || 'OPEN', closedAt: info.closed_at || null,
+      });
+    }
+    groups.get(key).builds.push(b);
+  }
+  return [...groups.values()];   // metas are newest first, so each group's first build is its newest
+}
+
+function appSection(app, metas, prs) {
+  const name = metas[0].app || app;
+  const anchor = 'app-' + app.replace(/[^A-Za-z0-9_-]/g, '-');
+  const keepDays = prs && prs.keep_days;
+  const groups = groupBuilds(metas, prs);
+  const open = groups.filter(g => g.state === 'OPEN').sort((a, b) => (b.builds[0]._id > a.builds[0]._id ? 1 : -1));
+  const closed = groups.filter(g => g.state !== 'OPEN').sort((a, b) => String(b.closedAt).localeCompare(String(a.closedAt)));
+  const sec = el('section', { class: 'app', id: anchor }, el('h2', {}, name), el('div', { class: 'bundle' }, app));
+  open.forEach(g => sec.append(groupCard(g, keepDays)));
+  if (closed.length) {
+    const d = el('details', { class: 'closed' }, el('summary', {}, `Merged & closed (${closed.length})`));
+    closed.forEach(g => d.append(groupCard(g, keepDays)));
+    sec.append(d);
+  }
+  if (!open.length && !closed.length) sec.append(el('p', { class: 'empty' }, 'No builds.'));
   return sec;
 }
 
@@ -161,16 +220,18 @@ async function load() {
   }
   try {
     const apps = await listDirs('/builds/');
-    const sections = [];
-    for (const app of apps) {
-      const ids = (await listDirs(`/builds/${app}/`)).sort().reverse();
-      const metas = (await mapLimit(ids, 8, id => getMeta(app, id))).filter(Boolean);
-      if (metas.length) sections.push([app, metas]);
-    }
+    const sections = await Promise.all(apps.map(async app => {
+      const [ids, prs] = await Promise.all([listDirs(`/builds/${app}/`), tryJSON(`/builds/${app}/prs.json`)]);
+      ids.sort().reverse();
+      const metas = (await mapLimit(ids, 8, async id => {
+        const m = await tryJSON(`/builds/${app}/${id}/meta.json`);
+        return m ? { ...m, _app: app, _id: id } : null;
+      })).filter(Boolean);
+      return metas.length ? { app, metas, prs } : null;
+    }));
     if (mine !== generation) return;
-    // Apps with the newest build first.
-    sections.sort((a, b) => (b[1][0]._id > a[1][0]._id ? 1 : -1));
-    const rendered = sections.map(([app, metas]) => appSection(app, metas));
+    const found = sections.filter(Boolean).sort((a, b) => (b.metas[0]._id > a.metas[0]._id ? 1 : -1));
+    const rendered = found.map(s => appSection(s.app, s.metas, s.prs));
     navEl.replaceChildren(...(rendered.length > 1
       ? rendered.map(sec => el('a', { href: '#' + sec.id }, sec.querySelector('h2').textContent))
       : []));
